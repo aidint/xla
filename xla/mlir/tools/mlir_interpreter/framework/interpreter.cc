@@ -26,13 +26,20 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/Block.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
@@ -146,6 +153,122 @@ absl::StatusOr<SmallVector<InterpreterValue>> RunInterpreter(
     return absl::InvalidArgumentError("Interpreter failed, check error logs");
   }
   return results;
+}
+
+/*-------------------------------------------------------------*/
+// Evaluate
+/*-------------------------------------------------------------*/
+void Evaluate(OpBuilder builder, InterpreterState& state, Region& region,
+              ArrayRef<InterpreterValue> bbargs) {
+  if (state.HasFailure()) return;
+  assert(region.hasOneBlock() && "expected region to have one block");
+  InterpreterScope scope(state);
+
+  auto& block = region.getBlocks().front();
+  int counter = 0;
+  for (auto [value, interpreter_value] :
+       llvm::zip(block.getArguments(), bbargs)) {
+    scope.Set(value, interpreter_value);
+  }
+
+  for (mlir::Operation& op : llvm::make_early_inc_range(block)) {
+    if (op.hasTrait<OpTrait::IsTerminator>()) continue;
+
+    if (llvm::all_of(op.getOperands(), [&](auto val) {
+          return &scope.Get(val) != &scope.noVal;
+        })) {
+      auto results = Interpret(state, op);
+      auto result = results.pop_back_val();
+      // for now everything is i32
+      auto attr = IntegerAttr::get(op.getResult(0).getType(), result.AsInt());
+      {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPoint(&op);
+        auto newOp = arith::ConstantOp::create(builder, op.getLoc(), attr);
+        op.getResult(0).replaceAllUsesWith(newOp.getResult());
+        op.erase();
+        scope.Set(newOp.getResult(), result);
+      }
+
+    } else {
+      if (auto call = llvm::dyn_cast<func::CallOp>(op)) {
+        /// real call
+        auto funcOp = llvm::cast<func::FuncOp>(
+            state.GetSymbols().lookup(call.getCallee()));
+        builder.setInsertionPointAfter(funcOp);
+        auto newFunc = llvm::cast<func::FuncOp>(builder.clone(*funcOp));
+        newFunc.setName("new__" + funcOp.getName().str());
+
+        auto& entry = newFunc.getBody().front();
+
+        builder.setInsertionPointToStart(&entry);
+
+        /// Materialize args
+        SmallVector<int, 1> toBeRemoved;
+        for (auto [idx, zipped] : llvm::enumerate(
+                 llvm::zip(call.getOperands(), entry.getArguments()))) {
+          auto [callArg, funcArg] = zipped;
+
+          auto &inVal = scope.Get(callArg);
+          if (&inVal != &scope.noVal) {
+            auto attr = IntegerAttr::get(callArg.getType(), inVal.AsInt());
+            auto constArg =
+                arith::ConstantOp::create(builder, newFunc.getLoc(), attr);
+
+            funcArg.replaceAllUsesWith(constArg);
+            toBeRemoved.push_back(idx);
+          }
+        }
+
+
+        SmallVector<Value> callOperands(call.getOperands());
+        SmallVector<Type> inputs(newFunc.getFunctionType().getInputs());
+        for (auto idx : toBeRemoved) {
+          inputs.erase(inputs.begin() + idx);
+          entry.eraseArgument(idx);
+          callOperands.erase(callOperands.begin() + idx);
+        }
+
+
+        auto newType = FunctionType::get(newFunc.getContext(), inputs, newFunc.getFunctionType().getResults());
+        newFunc.setType(newType);
+
+        builder.setInsertionPoint(call);
+        auto newCall = func::CallOp::create(builder, call.getLoc(), newFunc, callOperands);
+        call.replaceAllUsesWith(newCall);
+        call.erase();
+
+        Evaluate(builder, state, newFunc.getRegion(), {});
+      }
+    }
+  }
+}
+
+void RunEvaluate(const mlir::SymbolTable& symbols, mlir::func::FuncOp function,
+                 ArrayRef<InterpreterValue> args, InterpreterOptions options) {
+  InterpreterState state{symbols, std::move(options)};
+  OpBuilder builder(function);
+  Evaluate(builder, state, function.getBody(), args);
+  function->getParentOp()->dump();
+  if (state.HasFailure()) {
+    llvm::errs() << "Error in evaluation\n";
+    exit(1);
+  }
+
+  ////////// test
+  ///
+  // auto i32 = builder.getI32Type();
+  // auto funcType = builder.getFunctionType({i32}, {i32});
+  //
+  // auto func =
+  //     func::FuncOp::create(builder, function.getLoc(), "my_new_func",
+  //     funcType);
+  //
+  // Block* entry = func.addEntryBlock();
+  // builder.setInsertionPointToStart(entry);
+  // func::ReturnOp::create(builder, function.getLoc(), entry->getArgument(0));
+  //
+  // function->getParentOp()->dump();
 }
 
 }  // namespace interpreter

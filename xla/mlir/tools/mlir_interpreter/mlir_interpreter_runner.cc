@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <iostream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,6 +47,9 @@ struct Options {
   llvm::cl::opt<bool> run_all_functions{
       "run-all", llvm::cl::desc("Run all functions in the module"),
       llvm::cl::init(false)};
+  llvm::cl::opt<std::string> partial_evaluation{
+      "partial", llvm::cl::desc("Partially evaluate function calls."),
+      llvm::cl::init("")};
 };
 
 static mlir::OwningOpRef<mlir::Operation *> ParseMlirInput(
@@ -89,6 +93,29 @@ static mlir::LogicalResult Run(mlir::ModuleOp module,
   return mlir::success();
 }
 
+static mlir::LogicalResult ParitalEvaluate(mlir::ModuleOp module,
+                                           mlir::func::FuncOp function) {
+
+  mlir::SymbolTable symbol_table{module};
+
+  
+  mlir::interpreter::RunEvaluate(symbol_table, function, {}, {});
+  
+  // if (!results.ok()) {
+  //   llvm::errs() << "Interpreter failed\n";
+  //   return mlir::failure();
+  // }
+  //
+  // if (!results->empty()) {
+  //   llvm::outs() << "Results:\n";
+  //   for (const auto &result : *results) {
+  //     llvm::outs() << result.ToString() << "\n";
+  //   }
+  // }
+
+  return mlir::success();
+}
+
 int main(int argc, char *argv[]) {
   // Flush llvm::outs before writing errors.
   llvm::errs().tie(&llvm::outs());
@@ -115,7 +142,19 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
-  if (options.run_all_functions) {
+  if (!options.partial_evaluation.empty()) {
+    auto func = options.partial_evaluation.getValue();
+    auto *funcOp = module.lookupSymbol(func);
+    if (!funcOp) {
+      llvm::errs() << "no `" << func << "` function found.\n";
+      return 1;
+    }
+
+    if (!ParitalEvaluate(module, llvm::cast<mlir::func::FuncOp>(funcOp)).succeeded()) {
+      return 1;
+    }
+    
+  } else if (options.run_all_functions) {
     bool all_succeeded = true;
     module.walk([&](mlir::func::FuncOp function) {
       if (!function.isPrivate()) {

@@ -128,11 +128,13 @@ class InterpreterScope {
 
   void Set(Value v, InterpreterValue iv) { values_[v] = std::move(iv); }
 
+  inline static const InterpreterValue noVal = InterpreterValue {-12345};
+
   const InterpreterValue& Get(Value v) {
     auto ret = values_.find(v);
     if (ret == values_.end()) {
       if (!parent_scope_) {
-        v.dump();
+        return noVal;
       }
 
       assert(parent_scope_ && "value not found");
@@ -187,6 +189,10 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
 absl::StatusOr<SmallVector<InterpreterValue>> RunInterpreter(
     const mlir::SymbolTable& symbols, mlir::func::FuncOp function,
     ArrayRef<InterpreterValue> args, InterpreterOptions options = {});
+
+void RunEvaluate(const mlir::SymbolTable& symbols, mlir::func::FuncOp function,
+                 ArrayRef<InterpreterValue> args,
+                 InterpreterOptions options = {});
 
 }  // namespace interpreter
 }  // namespace mlir
